@@ -3,26 +3,26 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 
 const app = express();
-
-// On déclare le PORT une seule fois ici
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 10000;
 
 app.use(cors());
 app.use(express.json());
 
-// ---------------------------------------------------------
-// 1. CONNEXION À TA BASE DE DONNÉES CLOUD (MONGODB ATLAS)
-// ---------------------------------------------------------
-// On utilise soit la variable d'environnement de Render, soit ton lien direct
+const PROXYCHECK_KEY = "1e57sn-017533-qlixz4-75p824";
+
+// 1. FONCTION VPN
+async function checkVPN(ip) {
+    try {
+        const response = await fetch("https://proxycheck.io/v2/" + ip + "?key=" + PROXYCHECK_KEY + "&vpn=1");
+        const data = await response.json();
+        return data[ip] && data[ip].proxy === "yes";
+    } catch (e) { return false; }
+}
+
+// 2. CONNEXION DB
 const mongoURI = process.env.MONGO_URI || 'mongodb+srv://nassimiikezbi_db_user:Code3966512@cluster0.t79nvm4.mongodb.net/cod_shield?appName=Cluster0';
+mongoose.connect(mongoURI).then(() => console.log('🟢 Bouclier Connecté'));
 
-mongoose.connect(mongoURI)
-    .then(() => console.log('🟢 Base de données CLOUD connectée avec succès !'))
-    .catch(err => console.error('🔴 Erreur de base de données :', err));
-
-// ---------------------------------------------------------
-// 2. LE SCHÉMA (Profil du "Fantôme")
-// ---------------------------------------------------------
 const customerSchema = new mongoose.Schema({
     phone: { type: String, required: true, unique: true },
     fingerprints: [String],
@@ -30,49 +30,58 @@ const customerSchema = new mongoose.Schema({
 });
 const Customer = mongoose.model('Customer', customerSchema);
 
-// ---------------------------------------------------------
-// 3. LA ROUTE POUR VERIFIER UN CLIENT (Le Bouclier)
-// ---------------------------------------------------------
+// 3. ROUTE DE VERIFICATION ULTIME
 app.post('/check-customer', async (req, res) => {
     try {
-        const { phone, fingerprintId } = req.body;
-        const suspect = await Customer.findOne({ $or: [{ phone: phone }, { fingerprints: fingerprintId }] });
+        const { phone, fingerprintId, gpu } = req.body; // On récupère le GPU envoyé par le site
+        const customerIP = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+        
+        let riskScore = 0;
+        let reasons = [];
 
-        if (!suspect) {
-            return res.json({ status: "OK", risk_score: 10, message: "Client inconnu. Risque faible." });
+        // --- TEST 1 : VPN ---
+        const isUsingVpn = await checkVPN(customerIP);
+        if (isUsingVpn) { riskScore += 40; reasons.push("VPN détecté"); }
+
+        // --- TEST 2 : ÉMULATEUR (GPU) ---
+        if (gpu) {
+            const suspiciousGPUs = ["swiftshader", "virtualbox", "vmware", "software rasterizer", "llvmpipe"];
+            const isEmulator = suspiciousGPUs.some(s => gpu.toLowerCase().includes(s));
+            if (isEmulator) { riskScore += 50; reasons.push("Émulateur détecté (" + gpu + ")"); }
         }
 
-        let riskScore = 50; 
-        if (suspect.rto_count >= 1) riskScore = 75;
-        if (suspect.rto_count >= 3) riskScore = 99;
+        // --- TEST 3 : HISTORIQUE RTO ---
+        const suspect = await Customer.findOne({ $or: [{ phone }, { fingerprints: fingerprintId }] });
+        if (suspect && suspect.rto_count >= 1) {
+            riskScore += 60;
+            reasons.push("Déjà signalé " + suspect.rto_count + " fois");
+        }
+
+        // STATUT
+        let status = "SAFE";
+        if (riskScore >= 40) status = "WARNING";
+        if (riskScore >= 80) status = "BLOCKED";
 
         res.json({
-            status: riskScore > 80 ? "BLOCKED" : "WARNING",
+            status,
             risk_score: riskScore,
-            rto_history: suspect.rto_count,
-            message: riskScore > 80 ? "DANGER : Bloquez le Cash on Delivery." : "ATTENTION : Appelez pour confirmer."
+            reasons,
+            details: { ip: customerIP, vpn: isUsingVpn, gpu: gpu || "Inconnu" }
         });
-    } catch (error) {
-        res.status(500).json({ error: "Erreur serveur" });
-    }
+    } catch (error) { res.status(500).json({ error: "Erreur" }); }
 });
 
-// ---------------------------------------------------------
-// 4. LA ROUTE POUR AJOUTER UN FANTOME (La Blacklist)
-// ---------------------------------------------------------
+// ROUTE REPORT
 app.post('/report-rto', async (req, res) => {
     try {
         const { phone, fingerprintId } = req.body;
-        const updatedCustomer = await Customer.findOneAndUpdate(
-            { phone: phone },
+        const updated = await Customer.findOneAndUpdate(
+            { phone },
             { $inc: { rto_count: 1 }, $addToSet: { fingerprints: fingerprintId } },
-            { new: true, upsert: true }
+            { returnDocument: 'after', upsert: true }
         );
-        res.json({ message: "Fantôme enregistré !", data: updatedCustomer });
-    } catch (error) {
-        res.status(500).json({ error: "Erreur lors de l'enregistrement" });
-    }
+        res.json({ message: "C'est dans la boîte !", data: updated });
+    } catch (e) { res.status(500).json({ error: "Erreur" }); }
 });
 
-// Lancement du serveur (Utilise la variable PORT déclarée en haut)
-app.listen(PORT, () => console.log(`🚀 Serveur actif sur le port ${PORT}`));
+app.listen(PORT, "0.0.0.0", () => console.log("🚀 Protection active sur port " + PORT));
